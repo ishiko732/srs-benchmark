@@ -10,12 +10,12 @@ ensemble then predicts a correction delta(x) in logit space, used as base_margin
 
     p = sigmoid(logit(p_base) + alpha * delta(x))
 
-alpha in [0, 1] is chosen on a walk-forward validation slice of the fold's train set, and
+alpha in [0, alpha_max] is chosen on a walk-forward validation slice of the fold's train set, and
 the booster is dropped (alpha = 0) when it does not improve that slice's log loss.
 
 Training rows never see the fold's own weights: their base predictions come from the
 previous fold's model (out-of-fold), and fold 0 uses a fit on its first 75% of rows. The
-36 features (FEATURE_NAMES) cover the base model's prediction and memory state, the
+38 features (FEATURE_NAMES) cover the base model's prediction and memory state, the
 current interval, the card's prior review history and the user's recent recall rate and
 base-model error, all strictly causal. Features a base model does not have (FSRS-7's
 short-term stability and two curve components) are NaN, which XGBoost routes natively.
@@ -100,12 +100,18 @@ FEATURE_NAMES: tuple[str, ...] = (
     "user_mode_ewma_recall_50",
     "user_ewma_fsrs_err_50",
     "user_mode_ewma_fsrs_err_100",
+    "prev_card_state",
+    "log1p_prev_card_duration_ms",
 )
 
 # --xgboost_neutralize: named feature sets held at a constant 0 in training and prediction,
-# so no tree can split on them (ablation without changing the 36-column layout).
+# so no tree can split on them (ablation without changing the 38-column layout).
 NEUTRALIZE_SETS: dict[str, tuple[str, ...]] = {
-    "user_recall": ("user_ewma_recall_20", "user_ewma_recall_200", "user_mode_ewma_recall_50"),
+    "user_recall": (
+        "user_ewma_recall_20",
+        "user_ewma_recall_200",
+        "user_mode_ewma_recall_50",
+    ),
     "user_ewma": (
         "user_ewma_recall_20",
         "user_ewma_recall_200",
@@ -400,6 +406,9 @@ class StaticUserFeatures:
     user_ewma_recall_200: np.ndarray
     user_mode_ewma_recall_50: np.ndarray
 
+    prev_card_state: np.ndarray
+    log1p_prev_card_duration_ms: np.ndarray
+
     def locate_rows(self, sub_df: pd.DataFrame) -> np.ndarray:
         sub_rth = sub_df["review_th"].to_numpy(dtype=np.int64)
         pos = np.searchsorted(self.review_th, sub_rth)
@@ -416,7 +425,8 @@ def precompute_static_user_features(dataset: pd.DataFrame) -> StaticUserFeatures
     """Vectorized extraction of all fold-invariant strictly causal features for one user.
 
     Contract:
-    - Card-level history features are derived ONLY from `dataset["tensor"]` (pre-review
+    - The last two columns come from the preceding valid same-card raw review.
+    - Other card-level history features are derived from `dataset["tensor"]` (pre-review
       [(t_0, r_0), ..., (t_{j-1}, r_{j-1})]), `delta_t`, `delta_t_int`, and `i`.
     - User-level recall history features use strict causal lag (`r < m` in ascending
       `review_th` order) and NEVER observe current or future `y`, `rating`, `duration`, or `state`.
@@ -520,6 +530,10 @@ def precompute_static_user_features(dataset: pd.DataFrame) -> StaticUserFeatures
     )
 
     return StaticUserFeatures(
+        prev_card_state=dataset["prev_card_state"].to_numpy(dtype=np.float32),
+        log1p_prev_card_duration_ms=dataset["log1p_prev_card_duration_ms"].to_numpy(
+            dtype=np.float32
+        ),
         review_th=review_th,
         y=y,
         is_same_day_bool=is_same_day_bool,
@@ -576,7 +590,7 @@ def build_feature_matrix(
     mode_ewma_fsrs_err_100: np.ndarray,
     neutralize: tuple[str, ...] = (),
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Assemble the [N, 36] float32 feature matrix X and float32 base_margin = logit(p_fsrs);
+    """Assemble the [N, 38] float32 feature matrix X and float32 base_margin = logit(p_fsrs);
     `neutralize` columns are set to 0."""
     log_sl = np.log(np.maximum(base_states.s_long, 0.0) + TIME_EPS)
     log_ss = np.log(np.maximum(base_states.s_short, 0.0) + TIME_EPS)
@@ -623,6 +637,8 @@ def build_feature_matrix(
         static.user_mode_ewma_recall_50[row_pos],
         ewma_fsrs_err_50,
         mode_ewma_fsrs_err_100,
+        static.prev_card_state[row_pos],
+        static.log1p_prev_card_duration_ms[row_pos],
     )
     if len(cols) != len(FEATURE_NAMES):
         raise RuntimeError(
@@ -640,7 +656,7 @@ def build_feature_matrix(
 class XGBoostConfig:
     """Hyperparameters for the walk-forward XGBoost residual."""
 
-    max_depth: int = 4
+    max_depth: int = 6
     learning_rate: float = 0.03
     num_boost_round: int = 250
     early_stopping_rounds: int = 25
@@ -661,6 +677,17 @@ class XGBoostConfig:
     min_alpha: float = 0.01
     nthread: int = 1
     seed: int = 42
+    alpha_max: float = 1.5
+
+    def __post_init__(self) -> None:
+        if self.max_depth < 0 or not np.isfinite(self.alpha_max) or self.alpha_max < 0:
+            raise ValueError("max_depth and alpha_max must be finite and nonnegative")
+
+    @classmethod
+    def from_config(cls, config: Config) -> XGBoostConfig:
+        return cls(
+            max_depth=config.xgboost_max_depth, alpha_max=config.xgboost_alpha_max
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -765,11 +792,15 @@ def _make_dmatrix(
     m_f32 = np.asarray(base_margin, dtype=np.float32)
     y_f32 = np.asarray(y, dtype=np.float32) if y is not None else None
     w_f32 = np.asarray(weight, dtype=np.float32) if weight is not None else None
+    if X_f32.shape[1] not in (36, len(FEATURE_NAMES)):
+        raise ValueError(
+            "Expected a legacy 36-column or current 38-column feature matrix"
+        )
     dmat = xgb.DMatrix(
         X_f32,
         label=y_f32,
         weight=w_f32,
-        feature_names=list(FEATURE_NAMES),
+        feature_names=list(FEATURE_NAMES[: X_f32.shape[1]]),
         nthread=nthread,
     )
     dmat.set_base_margin(m_f32)
@@ -876,18 +907,18 @@ def fit_fold_calibrator(
 
     opt = scipy.optimize.minimize_scalar(
         _val_objective,
-        bounds=(0.0, 1.0),
+        bounds=(0.0, config.alpha_max),
         method="bounded",
         options={"xatol": 1e-4},
     )
-    alpha_star = float(np.clip(opt.x, 0.0, 1.0))
+    alpha_star = float(opt.x)
     cal_val_loss = _val_objective(alpha_star)
 
-    # Also check endpoints explicitly in case optimum sits at alpha=1.0 or alpha=0.0
-    loss_at_one = _val_objective(1.0)
-    if loss_at_one < cal_val_loss:
-        alpha_star = 1.0
-        cal_val_loss = loss_at_one
+    # Check the upper endpoint explicitly. The baseline below covers zero.
+    loss_at_max = _val_objective(config.alpha_max)
+    if loss_at_max < cal_val_loss:
+        alpha_star = config.alpha_max
+        cal_val_loss = loss_at_max
 
     if (
         cal_val_loss >= base_val_loss - config.min_improvement_eps
@@ -947,6 +978,8 @@ def predict_calibrated_prob(
     if fitted.booster is None or fitted.alpha <= 0.0 or fitted.best_ntree <= 0:
         return clip_prob(sigmoid(m_f64), eps=eps)
 
+    if fitted.booster.feature_names == list(FEATURE_NAMES[:-2]):
+        X_test = X_test[:, :36]
     dtest = _make_dmatrix(X_test, m_f32)
     raw_margin = fitted.booster.predict(
         dtest,
@@ -993,6 +1026,14 @@ def check_global_meta(meta: dict[str, Any], config: Config) -> None:
             f"boosters were trained for {scope} {base_model} ({meta.get('priorMode')} prior), "
             f"not {config.xgboost} {config.model_name} ({prior} prior)"
         )
+    for key, requested in (
+        ("maxDepth", config.xgboost_max_depth),
+        ("alphaMax", config.xgboost_alpha_max),
+    ):
+        if key in meta and meta[key] != requested:
+            raise ValueError(
+                f"Saved booster {key}={meta[key]} differs from requested {requested}"
+            )
     trained_nz = list(meta.get("neutralizedFeatures", []))
     if trained_nz != list(neutralized_features(config)):
         raise ValueError(
@@ -1247,7 +1288,7 @@ def xgboost_predict(
     w_list, trainsets and testsets are the per-fold outputs of script._fit_folds.
     Returns the fold/partition test sets with columns p, s and d, in fold order.
     """
-    cfg = xgb_config or XGBoostConfig()
+    cfg = xgb_config or XGBoostConfig.from_config(config)
     global_map = None
     half = None
     if config.xgboost in ("global", "global-split"):
@@ -1271,7 +1312,7 @@ def xgboost_predict(
             and global_map is None
             and fold.split_i == len(w_list) - 1
         ):
-            _save_user_booster(fitted, fold, config, user_id)
+            _save_user_booster(fitted, fold, config, user_id, cfg)
         part_test = fold.part_test
         part_test["p"] = predict_calibrated_prob(fitted, fold.X_test, fold.m_test)
         part_test["s"] = fold.test_states.s_long
@@ -1281,7 +1322,11 @@ def xgboost_predict(
 
 
 def _save_user_booster(
-    fitted: FittedBooster, fold: _Fold, config: Config, user_id: int | None
+    fitted: FittedBooster,
+    fold: _Fold,
+    config: Config,
+    user_id: int | None,
+    cfg: XGBoostConfig,
 ) -> None:
     """--weights: keep the last fold's per-user booster next to the result's parameters
     (also the last fold's), as weights/<result name>/<user>[_<partition>].ubj + .json."""
@@ -1296,6 +1341,8 @@ def _save_user_booster(
     meta = {
         "fold": fold.split_i,
         "alpha": fitted.alpha,
+        "maxDepth": cfg.max_depth,
+        "alphaMax": cfg.alpha_max,
         "bestTrees": fitted.best_ntree,
         "modelFile": model_file,
         "features": list(FEATURE_NAMES),
@@ -1329,7 +1376,7 @@ def xgboost_anchor_arrays(
     xgb_config: XGBoostConfig | None = None,
 ) -> dict[int, dict[str, np.ndarray]]:
     """One anchor user's training arrays per fold index, capped to the most recent rows."""
-    cfg = xgb_config or XGBoostConfig()
+    cfg = xgb_config or XGBoostConfig.from_config(config)
     out: dict[int, dict[str, np.ndarray]] = {}
     for fold in _walk_folds(dataset, w_list, trainsets, testsets, config, fit_weights):
         arrays = _training_arrays(fold, not config.default_params, cfg)
@@ -1355,7 +1402,7 @@ def train_global_boosters(
 ) -> None:
     """Fit one pooled booster per fold index (per half for global-split) and write
     [half<h>_]fold_<k>.ubj plus the meta file."""
-    cfg = xgb_config or XGBoostConfig()
+    cfg = xgb_config or XGBoostConfig.from_config(config)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     halves = (0, 1) if config.xgboost == "global-split" else (None,)
@@ -1398,6 +1445,9 @@ def train_global_boosters(
         "priorMode": "default" if config.default_params else "trained",
         "xgboostVersion": xgb.__version__,
         "anchorUserIds": sorted(per_user),
+        "features": list(FEATURE_NAMES),
+        "maxDepth": cfg.max_depth,
+        "alphaMax": cfg.alpha_max,
         "neutralizedFeatures": list(neutralized_features(config)),
         "folds": folds,
     }

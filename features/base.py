@@ -199,7 +199,9 @@ class BaseFeatureEngineer(ABC):
         """
         # Add review sequence number
         df["review_th"] = np.arange(len(df)).astype(np.int64) + 1
-        if self.config.save_evaluation_file and "day_offset" in df.columns:
+        if (
+            self.config.save_evaluation_file or self.config.xgboost
+        ) and "day_offset" in df.columns:
             df["nth_today"] = df.groupby("day_offset").cumcount() + 1
         df.sort_values(by=["card_id", "review_th"], inplace=True)
 
@@ -211,6 +213,18 @@ class BaseFeatureEngineer(ABC):
             valid_rating = np.isin(rating_vals, (1, 2, 3, 4))
         if not valid_rating.all():
             df = df[valid_rating].copy()
+
+        if self.config.xgboost:
+            # Shift valid raw reviews before interval, sequence and outlier filtering.
+            previous = (
+                df.reindex(columns=["state", "duration"]).groupby(df["card_id"]).shift()
+            )
+            state, duration = previous["state"], previous["duration"]
+            df["prev_card_state"] = state.where(state.isin([0, 1, 2, 3])).astype(float)
+            valid_duration = duration.ge(0) & np.isfinite(duration)
+            df["log1p_prev_card_duration_ms"] = np.log1p(
+                duration.where(valid_duration).astype(float)
+            )
 
         # Handle two-button mode
         if self.config.two_buttons and len(df) > 0:

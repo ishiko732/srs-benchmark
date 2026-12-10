@@ -93,6 +93,15 @@ def create_parser():
         help="FSRS-XGBoost: add an XGBoost logit residual on top of the base FSRS model (models/fsrs_xgboost.py). per-user fits one booster per user and fold; global pools anchor users into one booster per fold (--xgboost_boosters); global-split trains one set per half of the users (user_id < 5000 / >= 5000) and scores each user with the other half's boosters. (default: off)",
     )
     parser.add_argument(
+        "--xgboost_max_depth", type=int, default=6, help="Maximum residual tree depth."
+    )
+    parser.add_argument(
+        "--xgboost_alpha_max",
+        type=float,
+        default=1.5,
+        help="Upper bound for validation shrinkage.",
+    )
+    parser.add_argument(
         "--xgboost_boosters",
         default=None,
         help="directory of the global boosters for --xgboost global (global_boosters_meta.json + fold_*.ubj); trained there first when it has none",
@@ -260,6 +269,8 @@ class Config:
         self.xgboost_boosters: str | None = args.xgboost_boosters
         if self.xgboost in ("global", "global-split") and not self.xgboost_boosters:
             raise ValueError(f"--xgboost {self.xgboost} requires --xgboost_boosters")
+        self.xgboost_max_depth = args.xgboost_max_depth
+        self.xgboost_alpha_max = args.xgboost_alpha_max
         self.xgboost_anchors: int = args.xgboost_anchors
         self.xgboost_neutralize: str | None = args.xgboost_neutralize
         if self.xgboost_neutralize and not self.xgboost:
@@ -342,6 +353,10 @@ class Config:
             _file_name_parts.append("-xgboost_global")
         elif self.xgboost == "global-split":
             _file_name_parts.append("-xgboost_global_split")
+        if self.xgboost and self.xgboost_max_depth != 6:
+            _file_name_parts.append(f"-depth{self.xgboost_max_depth}")
+        if self.xgboost and self.xgboost_alpha_max != 1.5:
+            _file_name_parts.append(f"-alpha_max{self.xgboost_alpha_max}")
         if self.xgboost and self.xgboost_neutralize:
             _file_name_parts.append(f"-nz_{self.xgboost_neutralize}")
         if self.two_buttons:

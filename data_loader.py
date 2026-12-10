@@ -12,10 +12,10 @@ class InsufficientUserDataError(ValueError):
 def read_revlogs(config: Config, user_id: int) -> pd.DataFrame:
     """Read one user's revlogs, pruned to the columns feature engineering consumes.
 
-    All columns are kept when exporting evaluation files (``--file``).
+    All columns are kept for evaluation exports and XGBoost raw review history.
     """
     columns = None
-    if not config.save_evaluation_file:
+    if not (config.save_evaluation_file or config.xgboost):
         columns = ["card_id", "rating", "elapsed_days"]
         if config.use_secs_intervals:
             columns.append("elapsed_seconds")
@@ -32,7 +32,9 @@ def _fill_numeric_na(df: pd.DataFrame) -> None:
     String/object/tensor columns are left untouched (a frame-wide ``fillna`` breaks on
     pandas 3 string dtypes and copies tensor columns).
     """
-    for col in df.columns:
+    for col in df.columns.difference(
+        ["prev_card_state", "log1p_prev_card_duration_ms"]
+    ):
         if pd.api.types.is_numeric_dtype(df[col]) and df[col].isna().any():
             df[col] = df[col].fillna(-1)
 
