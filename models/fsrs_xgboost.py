@@ -792,15 +792,13 @@ def _make_dmatrix(
     m_f32 = np.asarray(base_margin, dtype=np.float32)
     y_f32 = np.asarray(y, dtype=np.float32) if y is not None else None
     w_f32 = np.asarray(weight, dtype=np.float32) if weight is not None else None
-    if X_f32.shape[1] not in (36, len(FEATURE_NAMES)):
-        raise ValueError(
-            "Expected a legacy 36-column or current 38-column feature matrix"
-        )
+    if X_f32.ndim != 2 or X_f32.shape[1] != len(FEATURE_NAMES):
+        raise ValueError(f"Expected a {len(FEATURE_NAMES)}-column feature matrix")
     dmat = xgb.DMatrix(
         X_f32,
         label=y_f32,
         weight=w_f32,
-        feature_names=list(FEATURE_NAMES[: X_f32.shape[1]]),
+        feature_names=list(FEATURE_NAMES),
         nthread=nthread,
     )
     dmat.set_base_margin(m_f32)
@@ -969,6 +967,8 @@ def predict_calibrated_prob(
     eps: float = PROB_EPS,
 ) -> np.ndarray:
     """Predict calibrated recall probability p_calibrated = sigmoid(logit(p_fsrs) + alpha * delta_xgb)."""
+    if X_test.ndim != 2 or X_test.shape[1] != len(FEATURE_NAMES):
+        raise ValueError(f"Expected a {len(FEATURE_NAMES)}-column feature matrix")
     if len(m_test) == 0:
         return np.empty(0, dtype=np.float64)
 
@@ -978,8 +978,6 @@ def predict_calibrated_prob(
     if fitted.booster is None or fitted.alpha <= 0.0 or fitted.best_ntree <= 0:
         return clip_prob(sigmoid(m_f64), eps=eps)
 
-    if fitted.booster.feature_names == list(FEATURE_NAMES[:-2]):
-        X_test = X_test[:, :36]
     dtest = _make_dmatrix(X_test, m_f32)
     raw_margin = fitted.booster.predict(
         dtest,

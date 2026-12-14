@@ -186,23 +186,9 @@ def test_matrix_after_user_data_loading(tmp_path):
     np.testing.assert_allclose(matrix[:, 37], np.log1p(previous))
 
 
-def test_legacy_booster_predicts_from_first_36_columns():
-    import xgboost as xgb
+def test_prediction_rejects_wrong_feature_count():
     from models.fsrs_xgboost import FittedBooster, predict_calibrated_prob
 
-    x = np.arange(8 * 38, dtype=np.float32).reshape(8, 38)
-    m = np.zeros(8, dtype=np.float32)
-    legacy = xgb.DMatrix(
-        x[:, :36],
-        label=[0] * 4 + [1] * 4,
-        base_margin=m,
-        feature_names=list(FEATURE_NAMES[:36]),
-        nthread=1,
-    )
-    booster = xgb.train(
-        {"objective": "binary:logistic", "nthread": 1}, legacy, num_boost_round=1
-    )
-    fitted = FittedBooster(booster, 1, 1.0, 0.0, 0.0, 0.0, {})
-    np.testing.assert_allclose(
-        predict_calibrated_prob(fitted, x, m), booster.predict(legacy)
-    )
+    fitted = FittedBooster(None, 0, 0.0, 0.0, 0.0, 0.0, {})
+    with pytest.raises(ValueError, match="38-column"):
+        predict_calibrated_prob(fitted, np.zeros((1, 37)), np.zeros(1))
